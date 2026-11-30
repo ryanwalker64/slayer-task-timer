@@ -29,7 +29,7 @@ Shift-right-click the box or the info box to **Reset rate** or **Pause/resume**.
 | Hide after no kills for | How long the box and info box stay up without a task kill (0 never hides) |
 | Task complete notification | Notify you when the task is finished |
 | Pause when out of combat for | How long out of combat before the clock pauses |
-| Start pace again after idle for | How long out of combat before your pace is measured afresh |
+| Start pace again after no kills for | How long without a task kill, in game or logged out, before your pace is measured afresh |
 
 ## Good to know
 

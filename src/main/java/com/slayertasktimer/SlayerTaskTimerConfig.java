@@ -106,7 +106,7 @@ public interface SlayerTaskTimerConfig extends Config
 	@ConfigItem(
 		keyName = "pauseAfter",
 		name = "Pause when out of combat for",
-		description = "The clock stops after this long with no damage dealt or taken and no combat XP."
+		description = "The clock stops after this long with no damage dealt or taken."
 			+ " The idle stretch is taken back off the clock, so banking does not slow your pace."
 			+ " Long boss kills are never paused, because you are in combat the whole time.",
 		position = 0,
@@ -121,8 +121,9 @@ public interface SlayerTaskTimerConfig extends Config
 	@Units(Units.MINUTES)
 	@ConfigItem(
 		keyName = "resetAfter",
-		name = "Start pace again after idle for",
-		description = "After this long out of combat the pace is thrown away and measured afresh. 0 never resets.",
+		name = "Start pace again after no kills for",
+		description = "After this long without a task kill the pace is thrown away and measured afresh."
+			+ " Time logged out counts. 0 never resets.",
 		position = 1,
 		section = pausingSection
 	)

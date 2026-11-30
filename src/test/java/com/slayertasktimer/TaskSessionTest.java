@@ -180,7 +180,69 @@ public class TaskSessionTest
 		assertEquals(s.getKills(), loaded.getKills());
 		assertEquals(s.getNormalXp(), loaded.getNormalXp());
 		assertTrue(loaded.isIdlePaused());
-		assertFalse(new TaskSession().load("rubbish"));
+		final SavedTask nonsense = s.save();
+		nonsense.kills = -1;
+		assertFalse(new TaskSession().load(nonsense));
 		assertFalse(new TaskSession().load(null));
+	}
+
+	@Test
+	public void fightingSomethingElseForAgesResetsThePace()
+	{
+		final TaskSession s = new TaskSession();
+		for (int i = 0; i < 5; i++)
+		{
+			kill(s, 10_000, 1, 100);
+		}
+		// In combat the whole time, but never a task kill.
+		for (long t = 0; t < RESET + 60_000; t += TICK)
+		{
+			s.activity();
+			s.tick(TICK, PAUSE, RESET);
+		}
+		assertEquals(0, s.getKills());
+		// Only the fighting since the reset is on the clock, and it goes too after a break.
+		assertTrue(s.getActiveMs() <= 61_000);
+		run(s, 2 * 60_000);
+		assertEquals(0, s.getActiveMs());
+	}
+
+	@Test
+	public void timeLoggedOutCountsTowardsTheReset()
+	{
+		final TaskSession s = new TaskSession();
+		for (int i = 0; i < 5; i++)
+		{
+			kill(s, 10_000, 1, 100);
+		}
+		final TaskSession shortBreak = new TaskSession();
+		assertTrue(shortBreak.load(s.save()));
+		shortBreak.away(5 * 60_000);
+		shortBreak.tick(TICK, PAUSE, RESET);
+		assertEquals(5, shortBreak.getKills());
+
+		final TaskSession longBreak = new TaskSession();
+		assertTrue(longBreak.load(s.save()));
+		longBreak.away(3 * 60 * 60_000);
+		longBreak.tick(TICK, PAUSE, RESET);
+		assertEquals(0, longBreak.getKills());
+	}
+
+	@Test
+	public void manualPauseSurvivesSaveAndLoad()
+	{
+		final TaskSession s = new TaskSession();
+		for (int i = 0; i < 5; i++)
+		{
+			kill(s, 10_000, 1, 100);
+		}
+		s.setManualPaused(true);
+		final TaskSession loaded = new TaskSession();
+		assertTrue(loaded.load(s.save()));
+		assertTrue(loaded.isManualPaused());
+		// A manual pause holds the pace however long you are away.
+		loaded.away(3 * 60 * 60_000);
+		loaded.tick(TICK, PAUSE, RESET);
+		assertEquals(5, loaded.getKills());
 	}
 }

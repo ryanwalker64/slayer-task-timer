@@ -3,13 +3,9 @@ package com.slayertasktimer;
 import lombok.Getter;
 
 /**
- * Pace tracking for the current slayer task. Holds no game references so it
- * can be unit tested.
- *
- * <p>The clock only runs while there has been recent combat activity. When
- * activity stops for longer than the pause threshold, the idle stretch is
- * removed from the clock again, so banking and breaks never count but a long
- * boss kill (where you are fighting the whole time) always does.
+ * Pace tracking for the current slayer task: the kills and Slayer XP counted
+ * so far, measured against a {@link PaceClock}. Holds no game references so
+ * it can be unit tested.
  */
 class TaskSession
 {
@@ -22,8 +18,8 @@ class TaskSession
 	/** A tick's slayer XP must exceed this many average kills to be treated as a superior. */
 	static final int SUPERIOR_XP_FACTOR = 5;
 
-	@Getter
-	private long activeMs;
+	private final PaceClock clock = new PaceClock();
+
 	/** Real monsters killed, after bracelet corrections. */
 	@Getter
 	private int kills;
@@ -33,14 +29,6 @@ class TaskSession
 	private long superiorXp;
 	@Getter
 	private int superiorKills;
-
-	private long msSinceActivity;
-	private long idleMs;
-	private boolean started;
-	@Getter
-	private boolean idlePaused;
-	@Getter
-	private boolean manualPaused;
 	private boolean superiorPending;
 
 	private int tickKills;
@@ -49,41 +37,33 @@ class TaskSession
 	/** Any sign of combat: damage dealt or taken, or combat XP gained. */
 	void activity()
 	{
-		if (manualPaused)
-		{
-			return;
-		}
-		started = true;
-		idlePaused = false;
-		msSinceActivity = 0;
-		idleMs = 0;
+		clock.activity();
 	}
 
 	/** The game's task count went down by {@code amount}. */
 	void recordCountDrop(int amount)
 	{
-		if (manualPaused || amount <= 0)
+		if (!clock.isManualPaused() && amount > 0)
 		{
-			return;
+			tickKills += amount;
+			clock.kill();
 		}
-		tickKills += amount;
-		activity();
 	}
 
 	/** Slaughter triggered: a monster died without the count moving. */
 	void recordSlaughterProc()
 	{
-		if (!manualPaused)
+		if (!clock.isManualPaused())
 		{
 			tickKills++;
-			activity();
+			clock.kill();
 		}
 	}
 
 	/** Expeditious triggered: one monster moved the count by two. */
 	void recordExpeditiousProc()
 	{
-		if (!manualPaused)
+		if (!clock.isManualPaused())
 		{
 			tickKills--;
 		}
@@ -91,7 +71,7 @@ class TaskSession
 
 	void recordSlayerXp(int xp)
 	{
-		if (!manualPaused && xp > 0)
+		if (!clock.isManualPaused() && xp > 0)
 		{
 			tickXp += xp;
 		}
@@ -107,43 +87,27 @@ class TaskSession
 	 *
 	 * @param deltaMs      real time since the previous call
 	 * @param pauseAfterMs idle time before the clock pauses
-	 * @param resetAfterMs idle time before the pace is thrown away, 0 to disable
+	 * @param resetAfterMs time without a task kill before the pace is thrown away, 0 to disable
 	 */
 	void tick(long deltaMs, long pauseAfterMs, long resetAfterMs)
 	{
 		commitTick();
 
-		if (!started || manualPaused)
-		{
-			return;
-		}
-
-		idleMs += deltaMs;
-		if (resetAfterMs > 0 && idleMs >= resetAfterMs)
+		if (clock.advance(deltaMs, pauseAfterMs, resetAfterMs))
 		{
 			reset();
-			return;
 		}
-
-		if (idlePaused)
+		else if (kills == 0 && clock.isIdlePaused())
 		{
-			return;
+			// Combat that never led to a task kill was not part of this task.
+			clock.discardTime();
 		}
+	}
 
-		activeMs += deltaMs;
-		msSinceActivity += deltaMs;
-		if (msSinceActivity >= pauseAfterMs)
-		{
-			// Take the idle stretch back off the clock.
-			activeMs = Math.max(0, activeMs - msSinceActivity);
-			msSinceActivity = 0;
-			idlePaused = true;
-			if (kills == 0)
-			{
-				// Combat that never led to a task kill was not part of this task.
-				activeMs = 0;
-			}
-		}
+	/** Time spent logged out or with the client closed. */
+	void away(long ms)
+	{
+		clock.away(ms);
 	}
 
 	private void commitTick()
@@ -189,7 +153,7 @@ class TaskSession
 
 	boolean isReady()
 	{
-		return kills >= MIN_KILLS || (kills >= 1 && activeMs >= MIN_MS_FOR_SLOW_KILLS);
+		return kills >= MIN_KILLS || (kills >= 1 && clock.getActiveMs() >= MIN_MS_FOR_SLOW_KILLS);
 	}
 
 	double killsPerHour()
@@ -198,90 +162,76 @@ class TaskSession
 		{
 			return 0;
 		}
-		return kills / (Math.max(RATE_FLOOR_MS, activeMs) / 3_600_000d);
+		return kills / (Math.max(RATE_FLOOR_MS, clock.getActiveMs()) / 3_600_000d);
+	}
+
+	long getActiveMs()
+	{
+		return clock.getActiveMs();
+	}
+
+	boolean isIdlePaused()
+	{
+		return clock.isIdlePaused();
+	}
+
+	boolean isManualPaused()
+	{
+		return clock.isManualPaused();
 	}
 
 	boolean isPaused()
 	{
-		return manualPaused || idlePaused;
+		return clock.isPaused();
 	}
 
 	void setManualPaused(boolean paused)
 	{
 		commitTick();
-		manualPaused = paused;
-		if (paused)
-		{
-			// Don't count the stretch since the last activity.
-			activeMs = Math.max(0, activeMs - msSinceActivity);
-			msSinceActivity = 0;
-		}
-		else
-		{
-			idlePaused = true;
-			idleMs = 0;
-		}
+		clock.setManualPaused(paused);
 	}
 
 	/** Forget the pace. The task count itself lives in the game and is untouched. */
 	void reset()
 	{
-		activeMs = 0;
+		clock.restore(0, 0, false, false);
 		kills = 0;
 		normalXp = 0;
 		superiorXp = 0;
 		superiorKills = 0;
-		msSinceActivity = 0;
-		idleMs = 0;
-		started = false;
-		idlePaused = false;
-		manualPaused = false;
 		superiorPending = false;
 		tickKills = 0;
 		tickXp = 0;
 	}
 
-	/** Compact text form for saving between client restarts. */
-	String save()
+	/** The pace so far, for keeping between sessions. The caller fills in the task details. */
+	SavedTask save()
 	{
-		// Only time up to the last activity is safe to keep.
-		final long safeMs = idlePaused ? activeMs : Math.max(0, activeMs - msSinceActivity);
-		return safeMs + "," + kills + "," + normalXp + "," + superiorXp + "," + superiorKills;
+		final SavedTask saved = new SavedTask();
+		saved.activeMs = clock.savedMs();
+		saved.kills = kills;
+		saved.normalXp = normalXp;
+		saved.superiorXp = superiorXp;
+		saved.superiorKills = superiorKills;
+		saved.msSinceKill = clock.savedMsSinceKill();
+		saved.manualPaused = clock.isManualPaused();
+		return saved;
 	}
 
-	/** Restore from {@link #save()}. Returns false and leaves the session empty if unreadable. */
-	boolean load(String saved)
+	/** Restore from {@link #save()}. Returns false and leaves the session empty if it makes no sense. */
+	boolean load(SavedTask saved)
 	{
 		reset();
-		if (saved == null || saved.isEmpty())
+		if (saved == null || saved.activeMs < 0 || saved.kills < 0 || saved.normalXp < 0 || saved.superiorXp < 0
+			|| saved.superiorKills < 0 || saved.superiorKills > saved.kills || saved.msSinceKill < 0)
 		{
 			return false;
 		}
-		final String[] parts = saved.split(",");
-		if (parts.length != 5)
-		{
-			return false;
-		}
-		try
-		{
-			activeMs = Long.parseLong(parts[0]);
-			kills = Integer.parseInt(parts[1]);
-			normalXp = Long.parseLong(parts[2]);
-			superiorXp = Long.parseLong(parts[3]);
-			superiorKills = Integer.parseInt(parts[4]);
-		}
-		catch (NumberFormatException e)
-		{
-			reset();
-			return false;
-		}
-		if (activeMs < 0 || kills < 0 || normalXp < 0 || superiorXp < 0 || superiorKills < 0 || superiorKills > kills)
-		{
-			reset();
-			return false;
-		}
-		started = kills > 0;
-		idlePaused = started;
+		kills = saved.kills;
+		normalXp = saved.normalXp;
+		superiorXp = saved.superiorXp;
+		superiorKills = saved.superiorKills;
+		clock.restore(saved.activeMs, saved.msSinceKill, saved.manualPaused, kills > 0);
 		return true;
 	}
 }

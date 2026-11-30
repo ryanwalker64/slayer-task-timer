@@ -1,23 +1,20 @@
 package com.slayertasktimer;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
 import com.google.inject.Provides;
 import java.awt.image.BufferedImage;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
-import net.runelite.api.EquipmentInventorySlot;
 import net.runelite.api.GameState;
-import net.runelite.api.Item;
-import net.runelite.api.ItemContainer;
 import net.runelite.api.Skill;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameStateChanged;
@@ -26,7 +23,6 @@ import net.runelite.api.events.HitsplatApplied;
 import net.runelite.api.events.StatChanged;
 import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.gameval.DBTableID;
-import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.Notifier;
@@ -48,8 +44,9 @@ import net.runelite.client.util.Text;
 @Slf4j
 @PluginDescriptor(
 	name = "Slayer Task Timer",
-	description = "Shows the time and Slayer XP left on your Slayer task, including the effect of slayer bracelets",
-	tags = {"slayer", "task", "time", "eta", "bracelet", "slaughter", "expeditious"}
+	description = "Shows the time and Slayer XP left on your Slayer task,"
+		+ " including the effect of slaughter and expeditious bracelets",
+	tags = {"slayer", "task", "time", "timer", "eta", "xp", "bracelet", "slaughter", "expeditious"}
 )
 public class SlayerTaskTimerPlugin extends Plugin
 {
@@ -58,9 +55,8 @@ public class SlayerTaskTimerPlugin extends Plugin
 	static final String MENU_PAUSE = "Pause/resume";
 
 	private static final String KEY_SESSION = "session";
-	private static final String KEY_SESSION_TARGET = "sessionTarget";
-	private static final String KEY_SESSION_COUNT = "sessionCount";
-	private static final String KEY_BRACELET_KILLS = "braceletKills";
+	/** Keys from the first release, now folded into the one above. */
+	private static final String[] OLD_KEYS = {"sessionTarget", "sessionCount", "braceletKills"};
 
 	/** Task id the game uses for "Bosses"; the real boss is in a separate varbit. */
 	private static final int BOSS_TASK_ID = 98;
@@ -75,19 +71,12 @@ public class SlayerTaskTimerPlugin extends Plugin
 	private static final int SAVE_EVERY_TICKS = 100;
 	private static final long MAX_TICK_MS = 5_000;
 
+	/** Magic is left out: teleports and alchemy give Magic XP too. Spell damage still shows as a hitsplat. */
 	private static final Set<Skill> COMBAT_SKILLS = EnumSet.of(
-		Skill.ATTACK, Skill.STRENGTH, Skill.DEFENCE, Skill.RANGED, Skill.MAGIC, Skill.HITPOINTS, Skill.SLAYER);
+		Skill.ATTACK, Skill.STRENGTH, Skill.DEFENCE, Skill.RANGED, Skill.HITPOINTS, Skill.SLAYER);
 
 	private static final String SUPERIOR_MESSAGE = "A superior foe has appeared";
 	private static final String TASK_COMPLETE_MESSAGE = "You have completed your task!";
-	private static final String SLAUGHTER_PROC = "Your bracelet of slaughter prevents your slayer";
-	private static final String EXPEDITIOUS_PROC = "Your expeditious bracelet helps you progress your";
-	private static final String CRUMBLES = "It then crumbles to dust";
-	private static final Pattern SLAUGHTER_CHARGES = Pattern.compile(
-		"bracelet of slaughter (?:has|will start afresh from) (\\d+) charges?");
-	private static final Pattern EXPEDITIOUS_CHARGES = Pattern.compile(
-		"expeditious bracelet (?:has|will start afresh from) (\\d+) charges?");
-	private static final Pattern PROC_CHARGES = Pattern.compile("It has (\\d+) charges? left");
 
 	@Inject
 	private Client client;
@@ -122,9 +111,14 @@ public class SlayerTaskTimerPlugin extends Plugin
 	@Inject
 	private SlayerTaskTimerOverlay overlay;
 
+	@Inject
+	private Bracelets bracelets;
+
+	@Inject
+	private Gson gson;
+
 	private final TaskSession session = new TaskSession();
 	private final Map<Skill, Integer> lastXp = new EnumMap<>(Skill.class);
-	private final Map<BraceletType, Integer> charges = new EnumMap<>(BraceletType.class);
 
 	@Getter
 	private volatile TaskSnapshot snapshot = TaskSnapshot.NONE;
@@ -139,13 +133,14 @@ public class SlayerTaskTimerPlugin extends Plugin
 	private int lastCount = -1;
 	private int lastTarget = -1;
 	private String taskName;
-	private BraceletType taskBracelet;
 	/** Kills the bracelets have added (slaughter) or saved (expeditious) this task. */
 	private int braceletKills;
 	/** When the last task kill happened, or 0 if there has been none since the task or client started. */
 	private long lastKillNanos;
 	private long lastTickNanos;
 	private int ticksSinceSave;
+	private int savedKills;
+	private long lastAccount = -1;
 
 	@Provides
 	SlayerTaskTimerConfig provideConfig(ConfigManager configManager)
@@ -221,7 +216,8 @@ public class SlayerTaskTimerPlugin extends Plugin
 			session.tick(deltaMs, config.pauseAfter() * 1000L, config.resetAfter() * 60_000L);
 		}
 
-		if (++ticksSinceSave >= SAVE_EVERY_TICKS)
+		// Save on every kill, so a hop or logout loses nothing that was counted.
+		if (session.getKills() != savedKills || ++ticksSinceSave >= SAVE_EVERY_TICKS)
 		{
 			saveSession();
 		}
@@ -244,20 +240,26 @@ public class SlayerTaskTimerPlugin extends Plugin
 		lastTarget = target;
 		hydrated = true;
 
+		final long account = client.getAccountHash();
+		if (account != lastAccount)
+		{
+			// A kill on another account says nothing about this one.
+			lastAccount = account;
+			lastKillNanos = 0;
+		}
+
 		for (Skill skill : Skill.values())
 		{
 			lastXp.put(skill, client.getSkillExperience(skill));
 		}
-		for (BraceletType type : BraceletType.values())
+		bracelets.load();
+		for (String old : OLD_KEYS)
 		{
-			final Integer saved = configManager.getRSProfileConfiguration(
-				SlayerTaskTimerConfig.GROUP, type.getChargesKey(), Integer.class);
-			charges.put(type, saved != null ? saved : -1);
+			configManager.unsetRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, old);
 		}
 
 		taskName = count > 0 ? lookupTaskName() : null;
 		updateInfoBox();
-		taskBracelet = null;
 		restoreSession(count, target);
 		snapshot = buildSnapshot();
 		pushToPanel();
@@ -266,35 +268,45 @@ public class SlayerTaskTimerPlugin extends Plugin
 	/** Keep the saved pace only if it clearly belongs to the task still in progress. */
 	private void restoreSession(int count, int target)
 	{
-		final Integer savedTarget = configManager.getRSProfileConfiguration(
-			SlayerTaskTimerConfig.GROUP, KEY_SESSION_TARGET, Integer.class);
-		final Integer savedCount = configManager.getRSProfileConfiguration(
-			SlayerTaskTimerConfig.GROUP, KEY_SESSION_COUNT, Integer.class);
-		final String saved = configManager.getRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_SESSION);
-
-		final boolean sameTask = count > 0 && savedTarget != null && savedCount != null
-			&& savedTarget == target && count <= savedCount;
-		if (!sameTask || !session.load(saved))
+		SavedTask saved = null;
+		try
 		{
-			session.reset();
+			saved = gson.fromJson(
+				configManager.getRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_SESSION), SavedTask.class);
+		}
+		catch (JsonParseException e)
+		{
+			log.debug("Ignoring unreadable saved pace", e);
 		}
 
-		final Integer savedBraceletKills = configManager.getRSProfileConfiguration(
-			SlayerTaskTimerConfig.GROUP, KEY_BRACELET_KILLS, Integer.class);
-		braceletKills = sameTask && savedBraceletKills != null ? savedBraceletKills : 0;
+		final boolean sameTask = saved != null && count > 0 && saved.target == target && count <= saved.count;
+		if (sameTask && session.load(saved))
+		{
+			braceletKills = saved.braceletKills;
+			session.away(System.currentTimeMillis() - saved.savedAt);
+		}
+		else
+		{
+			session.reset();
+			braceletKills = 0;
+		}
+		savedKills = session.getKills();
 	}
 
 	private void saveSession()
 	{
 		ticksSinceSave = 0;
+		savedKills = session.getKills();
 		if (!hydrated || client.getGameState() != GameState.LOGGED_IN)
 		{
 			return;
 		}
-		configManager.setRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_SESSION, session.save());
-		configManager.setRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_SESSION_TARGET, lastTarget);
-		configManager.setRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_SESSION_COUNT, lastCount);
-		configManager.setRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_BRACELET_KILLS, braceletKills);
+		final SavedTask saved = session.save();
+		saved.target = lastTarget;
+		saved.count = lastCount;
+		saved.braceletKills = braceletKills;
+		saved.savedAt = System.currentTimeMillis();
+		configManager.setRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, KEY_SESSION, gson.toJson(saved));
 	}
 
 	@Subscribe
@@ -321,7 +333,7 @@ public class SlayerTaskTimerPlugin extends Plugin
 		{
 			log.debug("New slayer task: target={} count={}", target, count);
 			session.reset();
-			taskBracelet = null;
+			bracelets.newTask();
 			braceletKills = 0;
 			lastKillNanos = 0;
 			taskName = lookupTaskName();
@@ -384,55 +396,18 @@ public class SlayerTaskTimerPlugin extends Plugin
 			notifier.notify(config.taskCompleteNotification(),
 				"Slayer task complete" + (taskName != null ? ": " + taskName : ""));
 		}
-		else if (msg.startsWith(SLAUGHTER_PROC))
+		else if (msg.startsWith(BraceletType.SLAUGHTER.getProcMessage()))
 		{
 			session.recordSlaughterProc();
 			braceletKills++;
 			lastKillNanos = System.nanoTime();
-			setCharges(BraceletType.SLAUGHTER, chargesAfterProc(msg));
 		}
-		else if (msg.startsWith(EXPEDITIOUS_PROC))
+		else if (msg.startsWith(BraceletType.EXPEDITIOUS.getProcMessage()))
 		{
 			session.recordExpeditiousProc();
 			braceletKills--;
-			setCharges(BraceletType.EXPEDITIOUS, chargesAfterProc(msg));
 		}
-		else
-		{
-			// "Check" and "Break" messages.
-			readCharges(BraceletType.SLAUGHTER, SLAUGHTER_CHARGES, msg);
-			readCharges(BraceletType.EXPEDITIOUS, EXPEDITIOUS_CHARGES, msg);
-		}
-	}
-
-	private static int chargesAfterProc(String msg)
-	{
-		if (msg.contains(CRUMBLES))
-		{
-			// The next bracelet starts full.
-			return BraceletType.FULL_CHARGES;
-		}
-		final Matcher m = PROC_CHARGES.matcher(msg);
-		return m.find() ? Integer.parseInt(m.group(1)) : -1;
-	}
-
-	private void readCharges(BraceletType type, Pattern pattern, String msg)
-	{
-		final Matcher m = pattern.matcher(msg);
-		if (m.find())
-		{
-			setCharges(type, Integer.parseInt(m.group(1)));
-		}
-	}
-
-	private void setCharges(BraceletType type, int value)
-	{
-		if (value < 0)
-		{
-			return;
-		}
-		charges.put(type, value);
-		configManager.setRSProfileConfiguration(SlayerTaskTimerConfig.GROUP, type.getChargesKey(), value);
+		bracelets.readMessage(msg);
 	}
 
 	private String lookupTaskName()
@@ -501,29 +476,9 @@ public class SlayerTaskTimerPlugin extends Plugin
 			}
 		}
 
-		// Bracelets: the one worn now, or the one used earlier this task if spares are still carried.
-		final BraceletType worn = wornBracelet();
-		if (worn != null)
-		{
-			taskBracelet = worn;
-		}
-		BraceletType bracelet = null;
-		int chargesAvailable = 0;
-		if (taskBracelet != null)
-		{
-			final int bracelets = inventoryCount(taskBracelet.getItemId()) + (worn == taskBracelet ? 1 : 0);
-			if (bracelets > 0)
-			{
-				bracelet = taskBracelet;
-				final int known = charges.getOrDefault(bracelet, -1);
-				final int current = known >= 0 ? known : BraceletType.FULL_CHARGES;
-				chargesAvailable = current + (bracelets - 1) * BraceletType.FULL_CHARGES;
-			}
-		}
-
 		final boolean ready = session.isReady();
 		final double killsPerHour = session.killsPerHour();
-		final double killsLeft = BraceletForecast.expectedKills(remaining, bracelet, chargesAvailable);
+		final double killsLeft = bracelets.expectedKills(remaining);
 
 		long secondsLeft = -1;
 		long xpLeft = -1;
@@ -567,34 +522,6 @@ public class SlayerTaskTimerPlugin extends Plugin
 			|| System.nanoTime() - lastKillNanos < hideAfterMinutes * 60_000_000_000L;
 	}
 
-	private BraceletType wornBracelet()
-	{
-		final ItemContainer worn = client.getItemContainer(InventoryID.WORN);
-		if (worn == null)
-		{
-			return null;
-		}
-		final Item gloves = worn.getItem(EquipmentInventorySlot.GLOVES.getSlotIdx());
-		if (gloves == null)
-		{
-			return null;
-		}
-		for (BraceletType type : BraceletType.values())
-		{
-			if (type.getItemId() == gloves.getId())
-			{
-				return type;
-			}
-		}
-		return null;
-	}
-
-	private int inventoryCount(int itemId)
-	{
-		final ItemContainer inventory = client.getItemContainer(InventoryID.INV);
-		return inventory == null ? 0 : inventory.count(itemId);
-	}
-
 	/** Throw the pace away and measure afresh from the next kill. */
 	void resetRate()
 	{
@@ -617,6 +544,7 @@ public class SlayerTaskTimerPlugin extends Plugin
 			session.setManualPaused(!session.isManualPaused());
 			if (hydrated)
 			{
+				saveSession();
 				snapshot = buildSnapshot();
 				pushToPanel();
 			}
@@ -648,7 +576,7 @@ public class SlayerTaskTimerPlugin extends Plugin
 		{
 			return;
 		}
-		updateInfoBox();
+		clientThread.invoke(this::updateInfoBox);
 		updateSidePanel();
 	}
 
